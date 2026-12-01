@@ -1,5 +1,5 @@
 import { decrypt, encrypt, pkceChallenge, randomToken } from "./crypto";
-import type { Env } from "./env";
+import { isAllowed, type Env } from "./env";
 import { GMAIL_READONLY, GoogleAuthError, exchangeCode, googleAuthUrl, isPersonalGmail, userInfo } from "./google";
 import { escapeHtml, htmlResponse, linkStartPage, messagePage } from "./html";
 import { consumeOneTimeToken, createOneTimeToken, saveAccount } from "./store";
@@ -17,16 +17,24 @@ const STATE_TTL = 10 * 60;
 const STATE_COOKIE = "__Host-gmails-link";
 
 interface LinkData {
+  /** The signed-in user who asked for the link; the account is linked to them only. */
+  user: string;
   loginHint?: string;
 }
 interface StateData {
+  user: string;
   verifier: string;
   binding: string;
   loginHint?: string;
 }
 
-export async function createLinkUrl(env: Env, origin: string, loginHint?: string): Promise<{ url: string; expiresInMinutes: number }> {
-  const data: LinkData = loginHint ? { loginHint } : {};
+export async function createLinkUrl(
+  env: Env,
+  origin: string,
+  user: string,
+  loginHint?: string,
+): Promise<{ url: string; expiresInMinutes: number }> {
+  const data: LinkData = { user: user.toLowerCase(), ...(loginHint ? { loginHint } : {}) };
   const token = await createOneTimeToken(env, "link", LINK_TTL, JSON.stringify(data));
   return { url: `${origin}${LINK_PATH}?t=${encodeURIComponent(token)}`, expiresInMinutes: LINK_TTL / 60 };
 }
@@ -46,7 +54,8 @@ export async function handleLink(req: Request, env: Env): Promise<Response> {
     return messagePage("Link expired", "This link was already used or has expired. Ask your assistant for a new one (link_account).", 400);
   }
   const link = JSON.parse(consumed.data ?? "{}") as LinkData;
-  const state: StateData = { verifier: randomToken(48), binding: randomToken(), loginHint: link.loginHint };
+  if (!isAllowed(env, link.user)) return messagePage("Not allowed", "This link belongs to a user who no longer has access.", 403);
+  const state: StateData = { user: link.user, verifier: randomToken(48), binding: randomToken(), loginHint: link.loginHint };
   const stateToken = await createOneTimeToken(env, "state", STATE_TTL, await encrypt(env.APP_SECRET, JSON.stringify(state), "link-state"));
 
   const location = googleAuthUrl(env, {
@@ -108,7 +117,10 @@ export async function handleLinkCallback(req: Request, env: Env): Promise<Respon
       clear,
     );
   }
-  await saveAccount(env, user.email, token.refresh_token, token.access_token, token.expires_in);
+  if (!isAllowed(env, state.user)) {
+    return htmlResponse("Not allowed", "<p>The user who asked for this link no longer has access.</p>", 403, clear);
+  }
+  await saveAccount(env, state.user, user.email, token.refresh_token, token.access_token, token.expires_in);
   return htmlResponse(
     "Gmail account linked",
     `<p><strong>${escapeHtml(user.email)}</strong> is linked (read-only). You can close this tab and go back to your assistant.</p>`,

@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { readFileSync, readdirSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { createMcpHandler } from "@modelcontextprotocol/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -9,7 +9,8 @@ import { saveAccount } from "../src/store";
 /** Just enough of D1 on top of node:sqlite. */
 function fakeD1(): D1Database {
   const db = new DatabaseSync(":memory:");
-  db.exec(readFileSync(new URL("../migrations/0001_init.sql", import.meta.url), "utf8"));
+  const dir = new URL("../migrations/", import.meta.url);
+  for (const f of readdirSync(dir).sort()) db.exec(readFileSync(new URL(f, dir), "utf8"));
   const stmt = (sql: string, params: unknown[] = []) => ({
     bind: (...p: unknown[]) => stmt(sql, p),
     first: async () => (db.prepare(sql).get(...(params as never[])) as unknown) ?? null,
@@ -65,13 +66,21 @@ describe("MCP server", () => {
   let rpc: (method: string, params?: unknown) => Promise<any>;
 
   beforeEach(async () => {
-    env = { DB: fakeD1(), APP_SECRET: "s".repeat(40), GOOGLE_CLIENT_ID: "id", GOOGLE_CLIENT_SECRET: "sec", OWNER_EMAIL: "o@gmail.com" } as Env;
-    await saveAccount(env, "a@gmail.com", "refresh-a", "tok-a", 3600);
-    await saveAccount(env, "b@gmail.com", "refresh-b", "tok-b", 3600);
+    env = { DB: fakeD1(), APP_SECRET: "s".repeat(40), GOOGLE_CLIENT_ID: "id", GOOGLE_CLIENT_SECRET: "sec", ALLOWED_EMAILS: "me@gmail.com, friend@gmail.com" } as Env;
+    await saveAccount(env, "me@gmail.com", "a@gmail.com", "refresh-a", "tok-a", 3600);
+    await saveAccount(env, "me@gmail.com", "b@gmail.com", "refresh-b", "tok-b", 3600);
+    // A friend's accounts: one private, one also linked by me (shared family inbox).
+    await saveAccount(env, "friend@gmail.com", "secret@gmail.com", "refresh-s", "tok-s", 3600);
+    await saveAccount(env, "friend@gmail.com", "b@gmail.com", "refresh-b2", "tok-b", 3600);
     vi.stubGlobal("fetch", gmailMock());
-    const handler = createMcpHandler(() => createServer(env, "https://mcp.example.com"));
+    rpc = rpcAs("me@gmail.com");
+    await rpc("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "t", version: "1" } });
+  });
+
+  function rpcAs(user: string) {
+    const handler = createMcpHandler(() => createServer(env, "https://mcp.example.com", user));
     let id = 0;
-    rpc = async (method, params) => {
+    return async (method: string, params?: unknown): Promise<any> => {
       const res = await handler.fetch(
         new Request("https://mcp.example.com/mcp", {
           method: "POST",
@@ -83,8 +92,7 @@ describe("MCP server", () => {
       const data = text.startsWith("{") ? text : (text.split("\n").find((l) => l.startsWith("data:")) ?? "").slice(5);
       return JSON.parse(data);
     };
-    await rpc("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "t", version: "1" } });
-  });
+  }
   afterEach(() => vi.unstubAllGlobals());
 
   it("lists tools, including ChatGPT's search and fetch", async () => {
@@ -122,7 +130,28 @@ describe("MCP server", () => {
   });
 
   it("link_account returns a one-time URL on this server", async () => {
-    const r = await rpc("tools/call", { name: "link_account", arguments: {} });
+    const r = await rpc("tools/call", { name: "link_account", arguments: { email: "new@gmail.com" } });
     expect(JSON.parse(r.result.content[0].text).url).toMatch(/^https:\/\/mcp\.example\.com\/link\?t=/);
+  });
+
+  it("never shows another user's accounts", async () => {
+    const mine = JSON.parse((await rpc("tools/call", { name: "list_accounts", arguments: {} })).result.content[0].text);
+    expect(mine.accounts.map((a: any) => a.email).sort()).toEqual(["a@gmail.com", "b@gmail.com"]);
+    const r = await rpc("tools/call", { name: "get_message", arguments: { account: "secret@gmail.com", message_id: "x" } });
+    expect(r.result.isError).toBe(true);
+    const s = await rpc("tools/call", { name: "search_emails", arguments: { accounts: ["secret@gmail.com"] } });
+    expect(s.result.isError).toBe(true);
+
+    const friend = rpcAs("friend@gmail.com");
+    const theirs = JSON.parse((await friend("tools/call", { name: "list_accounts", arguments: {} })).result.content[0].text);
+    expect(theirs.accounts.map((a: any) => a.email).sort()).toEqual(["b@gmail.com", "secret@gmail.com"]);
+  });
+
+  it("unlinking a shared Gmail keeps the other user's link and Google grant", async () => {
+    const r = await rpc("tools/call", { name: "unlink_account", arguments: { email: "b@gmail.com" } });
+    expect(JSON.parse(r.result.content[0].text)).toEqual({ removed: "b@gmail.com", google_access_revoked: false });
+    const friend = rpcAs("friend@gmail.com");
+    const theirs = JSON.parse((await friend("tools/call", { name: "list_accounts", arguments: {} })).result.content[0].text);
+    expect(theirs.accounts.map((a: any) => a.email)).toContain("b@gmail.com");
   });
 });

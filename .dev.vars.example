@@ -1,4 +1,4 @@
 GOOGLE_CLIENT_ID=your-client-id.apps.googleusercontent.com
 GOOGLE_CLIENT_SECRET=your-client-secret
-OWNER_EMAIL=you@gmail.com
+ALLOWED_EMAILS=you@gmail.com,friend@gmail.com
 APP_SECRET=replace-with-at-least-32-random-characters

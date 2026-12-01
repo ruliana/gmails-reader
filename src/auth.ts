@@ -1,14 +1,15 @@
 import { AuthorizationError, CimdFetchError, authorizationErrorRedirect } from "@cloudflare/workers-oauth-provider";
 import type { AuthRequest } from "@cloudflare/workers-oauth-provider";
 import { derivedSecret, pkceChallenge, randomToken } from "./crypto";
-import { sameEmail, type Env, type OwnerProps } from "./env";
+import { isAllowed, type Env, type UserProps } from "./env";
 import { GMAIL_READONLY, GoogleAuthError, exchangeCode, googleAuthUrl, isPersonalGmail, userInfo } from "./google";
 import { consentPage, messagePage } from "./html";
-import { getAccount, saveAccount } from "./store";
+import { saveAccount } from "./store";
 
 /**
- * Owner sign-in for MCP clients: consent page, then Google, then back to the client.
- * The same Google sign-in also links the owner's own Gmail (read-only) as a searchable account.
+ * User sign-in for MCP clients: consent page, then Google, then back to the client.
+ * Only addresses in ALLOWED_EMAILS get a grant. The same Google sign-in also links the
+ * user's own Gmail (read-only) as one of their searchable accounts.
  */
 
 export const OWNER_CALLBACK_PATH = "/callback";
@@ -19,9 +20,6 @@ async function rememberOptions(env: Env) {
 
 async function redirectToGoogle(env: Env, origin: string, request: AuthRequest, headers?: Headers): Promise<Response> {
   const verifier = randomToken(48);
-  // Only force Google's consent screen (needed for a fresh refresh token) when the owner's Gmail isn't linked yet.
-  const owner = await getAccount(env, env.OWNER_EMAIL);
-  const needsRefreshToken = !owner || owner.status !== "active";
   const up = await env.OAUTH_PROVIDER.beginUpstream(request, { data: { verifier }, headers });
   up.headers.set(
     "Location",
@@ -30,9 +28,8 @@ async function redirectToGoogle(env: Env, origin: string, request: AuthRequest, 
       state: up.state,
       codeChallenge: await pkceChallenge(verifier),
       scopes: ["openid", "email", GMAIL_READONLY],
+      // Google issues a refresh token only on the consent screen, and the user isn't known yet.
       offline: true,
-      forceConsent: needsRefreshToken,
-      loginHint: env.OWNER_EMAIL,
     }),
   );
   return new Response(null, { status: 302, headers: up.headers });
@@ -78,15 +75,15 @@ export async function handleOwnerCallback(req: Request, env: Env): Promise<Respo
     }
     const token = await exchangeCode(env, code, url.origin + OWNER_CALLBACK_PATH, data.verifier);
     const user = await userInfo(token.access_token);
-    if (!user.email_verified || !sameEmail(user.email, env.OWNER_EMAIL)) {
-      return messagePage("Not allowed", `${user.email} is not the owner of this server. Sign in with the owner's Google account.`, 403);
+    if (!user.email_verified || !isAllowed(env, user.email)) {
+      return messagePage("Not allowed", `${user.email} is not allowed to use this server. Ask its owner to add you.`, 403);
     }
-    // Link the owner's own Gmail when Google granted read access and a refresh token.
+    // Link the user's own Gmail when Google granted read access and a refresh token.
     const granted = (token.scope ?? "").split(" ");
     if (token.refresh_token && granted.includes(GMAIL_READONLY) && isPersonalGmail(user.email)) {
-      await saveAccount(env, user.email, token.refresh_token, token.access_token, token.expires_in);
+      await saveAccount(env, user.email, user.email, token.refresh_token, token.access_token, token.expires_in);
     }
-    const props: OwnerProps = { email: user.email };
+    const props: UserProps = { email: user.email };
     const { redirectTo } = await env.OAUTH_PROVIDER.completeAuthorization({
       request,
       userId: user.email,

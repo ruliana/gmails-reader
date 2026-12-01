@@ -1,7 +1,7 @@
 import { OAuthProvider } from "@cloudflare/workers-oauth-provider";
 import { createMcpHandler } from "agents/mcp/server";
 import { OWNER_CALLBACK_PATH, handleAuthorize, handleOwnerCallback } from "./auth";
-import { ConfigError, assertConfigured, sameEmail, type Env, type OwnerProps } from "./env";
+import { ConfigError, assertConfigured, isAllowed, type Env, type UserProps } from "./env";
 import { messagePage } from "./html";
 import { LINK_CALLBACK_PATH, LINK_PATH, handleLink, handleLinkCallback } from "./link";
 import { createServer } from "./mcp";
@@ -11,13 +11,14 @@ const MCP_PATH = "/mcp";
 const DAY = 24 * 60 * 60;
 
 const mcpApi = {
-  async fetch(request: Request, env: Env, ctx: ExecutionContext & { props?: OwnerProps }): Promise<Response> {
-    // Defense in depth: the grant was issued to the owner, but OWNER_EMAIL may have changed since.
-    if (!ctx.props?.email || !sameEmail(ctx.props.email, env.OWNER_EMAIL)) {
-      return new Response("Forbidden: this grant does not belong to the configured owner. Reconnect.", { status: 403 });
+  async fetch(request: Request, env: Env, ctx: ExecutionContext & { props?: UserProps }): Promise<Response> {
+    // Checked on every request, so removing someone from ALLOWED_EMAILS cuts them off immediately.
+    const user = ctx.props?.email;
+    if (!user || !isAllowed(env, user)) {
+      return new Response("Forbidden: this account is not in ALLOWED_EMAILS.", { status: 403 });
     }
     const origin = new URL(request.url).origin;
-    const handler = createMcpHandler(() => createServer(env, origin), { route: MCP_PATH });
+    const handler = createMcpHandler(() => createServer(env, origin, user.toLowerCase()), { route: MCP_PATH });
     return handler(request, env, ctx);
   },
 };
