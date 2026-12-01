@@ -72,13 +72,37 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
-      - name: Fill in this account's resource ids
+      # Finds the KV namespace and D1 database by name, creating them on first deploy.
+      # Repository variables KV_NAMESPACE_ID / D1_DATABASE_ID override the lookup.
+      - name: Find or create KV and D1, fill in their ids
         env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           KV_NAMESPACE_ID: ${{ vars.KV_NAMESPACE_ID }}
           D1_DATABASE_ID: ${{ vars.D1_DATABASE_ID }}
+          KV_TITLE: gmails-reader-oauth
+          D1_NAME: gmails-reader
         run: |
-          test -n "$KV_NAMESPACE_ID" || { echo "::error::Set repository variable KV_NAMESPACE_ID"; exit 1; }
-          test -n "$D1_DATABASE_ID" || { echo "::error::Set repository variable D1_DATABASE_ID"; exit 1; }
+          set -euo pipefail
+          api() { curl -fsS -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" -H "Content-Type: application/json" "$@"; }
+          base="https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID"
+          if [ -z "$KV_NAMESPACE_ID" ]; then
+            KV_NAMESPACE_ID=$(api "$base/storage/kv/namespaces?per_page=100" | jq -r --arg t "$KV_TITLE" '.result[] | select(.title == $t) | .id' | head -1)
+            if [ -z "$KV_NAMESPACE_ID" ]; then
+              KV_NAMESPACE_ID=$(api -X POST "$base/storage/kv/namespaces" -d "{\"title\":\"$KV_TITLE\"}" | jq -r '.result.id')
+              echo "Created KV namespace $KV_TITLE"
+            fi
+          fi
+          if [ -z "$D1_DATABASE_ID" ]; then
+            D1_DATABASE_ID=$(api "$base/d1/database?name=$D1_NAME" | jq -r --arg n "$D1_NAME" '.result[] | select(.name == $n) | .uuid' | head -1)
+            if [ -z "$D1_DATABASE_ID" ]; then
+              D1_DATABASE_ID=$(api -X POST "$base/d1/database" -d "{\"name\":\"$D1_NAME\"}" | jq -r '.result.uuid')
+              echo "Created D1 database $D1_NAME"
+            fi
+          fi
+          test -n "$KV_NAMESPACE_ID" && test "$KV_NAMESPACE_ID" != null
+          test -n "$D1_DATABASE_ID" && test "$D1_DATABASE_ID" != null
+          echo "KV namespace: $KV_NAMESPACE_ID  D1 database: $D1_DATABASE_ID"
           sed -i "s/REPLACE_WITH_YOUR_KV_NAMESPACE_ID/$KV_NAMESPACE_ID/; s/REPLACE_WITH_YOUR_D1_DATABASE_ID/$D1_DATABASE_ID/" wrangler.jsonc
       - name: Apply D1 migrations
         run: npx wrangler d1 migrations apply gmails-reader --remote

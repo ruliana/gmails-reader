@@ -28,23 +28,21 @@ A remote [MCP](https://modelcontextprotocol.io) server on Cloudflare Workers tha
 
 You need a Cloudflare account (the free plan works), a Google account, and Node.js 20+. It takes about 20 minutes.
 
-### 1. Install and create the Cloudflare resources
+### 1. Deploy to Cloudflare
+
+Easiest: fork or push this repository to GitHub, add the two Cloudflare secrets described in [Continuous deployment](#continuous-deployment), then run **Actions → CI → Run workflow** on `main`. The deploy job creates the KV namespace (`gmails-reader-oauth`) and the D1 database (`gmails-reader`) on first run, applies migrations and deploys.
+
+Or from your machine:
 
 ```sh
 git clone https://github.com/ruliana/gmails-reader.git
 cd gmails-reader
 npm install
 npx wrangler login
-
-npx wrangler kv namespace create OAUTH_KV   # note the "id"
-npx wrangler d1 create gmails-reader        # note the "database_id"
-```
-
-Put both ids into `wrangler.jsonc` locally (replacing the `REPLACE_WITH_…` placeholders) but **don't commit them**; CI fills them in from repository variables (see [Continuous deployment](#continuous-deployment)). Then:
-
-```sh
-npm run db:migrate                          # creates the tables in the remote D1 database
-npx wrangler deploy                         # first deploy, to learn your URL
+npx wrangler kv namespace create gmails-reader-oauth   # put its id in wrangler.jsonc (don't commit it)
+npx wrangler d1 create gmails-reader                   # put its database_id in wrangler.jsonc (don't commit it)
+npm run db:migrate
+npx wrangler deploy
 ```
 
 The deploy prints your Worker URL, e.g. `https://gmails-reader.<your-subdomain>.workers.dev`. Below it is called `BASE_URL`. (If you put the Worker on a custom domain, use that domain everywhere instead.)
@@ -114,7 +112,7 @@ One-time setup in GitHub → the repository → **Settings**:
 1. **Secrets and variables → Actions → Secrets:**
    - `CLOUDFLARE_API_TOKEN`: create at [dash.cloudflare.com/profile/api-tokens](https://dash.cloudflare.com/profile/api-tokens) from the **Edit Cloudflare Workers** template, and add the permission **Account → D1 → Edit**.
    - `CLOUDFLARE_ACCOUNT_ID`: shown by `npx wrangler whoami`, or on the Workers overview page.
-2. **Secrets and variables → Actions → Variables:** `KV_NAMESPACE_ID` and `D1_DATABASE_ID` from step 1 of Setup.
+2. Nothing else: the deploy job finds the KV namespace `gmails-reader-oauth` and D1 database `gmails-reader` by name and creates them if missing. (Optional: repository variables `KV_NAMESPACE_ID` / `D1_DATABASE_ID` override the lookup.)
 3. **Actions → General → Workflow permissions:** leave as is; the workflow requests the write access it needs per job.
 
 The Worker's own secrets (`GOOGLE_CLIENT_ID`, etc.) stay in Cloudflare (`wrangler secret put`); a deploy doesn't touch them.
