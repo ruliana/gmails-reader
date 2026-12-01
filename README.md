@@ -122,7 +122,6 @@ The Worker's own secrets (`GOOGLE_CLIENT_ID`, etc.) stay in Cloudflare (`wrangle
 Limits:
 
 - Only PRs from branches in this repository auto-merge. PRs from forks run the checks but never merge or deploy.
-- A PR that changes files under `.github/workflows/` can't be merged by the built-in `GITHUB_TOKEN` (GitHub forbids it), so merge those by hand.
 - Draft PRs don't merge until marked ready.
 
 ## Development
