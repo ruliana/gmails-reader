@@ -1,2 +1,113 @@
 # gmails-reader
-Read from multiple Gmail accounts from a single MCP
+
+A remote [MCP](https://modelcontextprotocol.io) server on Cloudflare Workers that searches and reads **several personal Gmail accounts** from one connector in Claude or ChatGPT.
+
+- **Read-only.** Google access uses only the `gmail.readonly` scope. Nothing can send, delete or modify mail.
+- **Single user.** Only the Google account you set as `OWNER_EMAIL` can connect an MCP client. Nothing about the owner is in the code; it all comes from secrets.
+- **Many Gmail accounts.** The `link_account` tool gives you a one-time link; open it, sign in with another `@gmail.com` account, and it becomes searchable.
+- **Gmail advanced search across all accounts.** From, to, subject, words, exact phrase, exclusions, date ranges, relative age, size, attachments, labels, folders, categories, read/starred state, or raw Gmail syntax.
+- **Storage.** Google refresh tokens are AES-256-GCM encrypted (key derived from `APP_SECRET`) in a D1 database on your Cloudflare account. MCP client tokens live in Workers KV, hashed, via [`workers-oauth-provider`](https://github.com/cloudflare/workers-oauth-provider).
+
+## Tools
+
+| Tool | What it does |
+| --- | --- |
+| `search_emails` | Structured Gmail advanced search across all linked accounts (or some). Returns summaries newest first, with paging per account. |
+| `get_message` | One email: headers, plain-text body (HTML converted), attachment list. |
+| `get_thread` | A whole conversation. |
+| `get_attachment_text` | Content of a text attachment (txt, csv, json, html, ics…). |
+| `list_labels` | Labels of an account, for the `label` filter. |
+| `list_accounts` | Linked accounts and their status. |
+| `link_account` | One-time URL (15 min) to add a Gmail account, or re-link one marked `needs_relink`. |
+| `unlink_account` | Remove an account and revoke its Google token. |
+| `search`, `fetch` | Simple query + fetch-by-id pair that ChatGPT connectors and deep research expect. |
+
+`search_emails` fields: `query` (raw Gmail syntax), `from`, `to`, `cc`, `bcc`, `subject`, `has_words`, `exact_phrase`, `doesnt_have`, `after`, `before` (YYYY-MM-DD), `newer_than`, `older_than` (`7d`, `3m`, `1y`), `has_attachment`, `filename`, `has` (drive, document, spreadsheet, …), `label`, `in` (inbox, sent, anywhere, …), `is` (unread, starred, important, …), `category`, `larger`, `smaller`, `list`, `deliveredto`, `rfc822msgid`, plus `accounts`, `max_results`, `page_tokens`, `include_spam_trash`.
+
+## Setup
+
+You need a Cloudflare account (the free plan works), a Google account, and Node.js 20+. It takes about 20 minutes.
+
+### 1. Install and create the Cloudflare resources
+
+```sh
+git clone https://github.com/ruliana/gmails-reader.git
+cd gmails-reader
+npm install
+npx wrangler login
+
+npx wrangler kv namespace create OAUTH_KV   # copy the "id" into wrangler.jsonc → kv_namespaces[0].id
+npx wrangler d1 create gmails-reader        # copy the "database_id" into wrangler.jsonc → d1_databases[0].database_id
+npm run db:migrate                          # creates the tables in the remote D1 database
+npx wrangler deploy                         # first deploy, to learn your URL
+```
+
+The deploy prints your Worker URL, e.g. `https://gmails-reader.<your-subdomain>.workers.dev`. Below it is called `BASE_URL`. (If you put the Worker on a custom domain, use that domain everywhere instead.)
+
+### 2. Create the Google OAuth app
+
+In the [Google Cloud console](https://console.cloud.google.com/):
+
+1. **Create a project** (any name).
+2. **Enable the Gmail API:** APIs & Services → Library → "Gmail API" → Enable.
+3. **Google Auth Platform → Branding:** app name (anything, e.g. "My Gmail reader"), your email as support and developer contact. Save.
+4. **Audience:** user type **External**. Then click **Publish app** so the status is **In production**. Do *not* submit for verification.
+   - Why: in *Testing*, Google expires refresh tokens after 7 days, so every account would need re-linking weekly. In *In production* without verification, tokens don't have that limit; the cost is an "unverified app" warning at sign-in and a cap of 100 users, both irrelevant for personal use.
+5. **Data access → Add or remove scopes:** add `openid`, `.../auth/userinfo.email` and `https://www.googleapis.com/auth/gmail.readonly`. Save.
+6. **Clients → Create client:** type **Web application**. Under *Authorized redirect URIs* add exactly:
+   - `BASE_URL/callback` (owner sign-in)
+   - `BASE_URL/link/callback` (linking Gmail accounts)
+7. Copy the **Client ID** and **Client secret**.
+
+When you sign in you will see "Google hasn't verified this app". Click **Advanced → Go to … (unsafe)**, and on the next screen keep the Gmail permission **ticked** (if it's unticked the link is refused).
+
+### 3. Set the secrets and deploy
+
+```sh
+npx wrangler secret put GOOGLE_CLIENT_ID       # from step 2.7
+npx wrangler secret put GOOGLE_CLIENT_SECRET   # from step 2.7
+npx wrangler secret put OWNER_EMAIL            # the Google account allowed to connect MCP clients
+openssl rand -base64 48                        # generate a value for the next one
+npx wrangler secret put APP_SECRET             # at least 32 characters; keep a copy somewhere safe
+npx wrangler deploy
+```
+
+Opening `BASE_URL` in a browser should now show a one-line page. If a secret is missing it says which.
+
+`APP_SECRET` encrypts the stored Google tokens. If you change or lose it, every Gmail account must be linked again.
+
+### 4. Connect your assistant
+
+The MCP endpoint is **`BASE_URL/mcp`** (streamable HTTP, OAuth). Both clients discover the OAuth endpoints and register themselves automatically; you don't enter a client ID or secret.
+
+- **Claude** (claude.ai, desktop, mobile): Settings → Connectors → **Add custom connector** → URL `BASE_URL/mcp` → Connect.
+- **ChatGPT:** Settings → Apps & Connectors → Advanced settings → enable **Developer mode**, then **Create** a connector with URL `BASE_URL/mcp` and authentication **OAuth**.
+
+(Menu names in both apps change often; look for "custom connector" or "developer mode" if these moved.)
+
+Connecting shows a short consent page on your Worker (**Allow**), then Google sign-in. Sign in with `OWNER_EMAIL`; any other account is refused. The connection stays valid as long as it's used at least once every 30 days.
+
+### 5. Link Gmail accounts
+
+Ask the assistant: *"Link a Gmail account"*. It calls `link_account` and shows you a URL. Open it, click **Continue with Google**, and sign in with the account to add. Repeat for each account, **including your own** if you want it searchable (signing in as owner does not link it).
+
+Then try: *"Find emails from my bank in all accounts since 2024-01-01 with PDF attachments."*
+
+## Things to know
+
+- **Re-linking.** Google can still revoke a token: changing that Google account's password revokes Gmail tokens, as does removing access at [myaccount.google.com/permissions](https://myaccount.google.com/permissions) or 6 months without use. The account then shows `needs_relink`; call `link_account` again.
+- **Limits.** Searches use Gmail's batch API (about 3 requests per account per search), so the Workers free plan (50 outbound requests per invocation) handles roughly 10–15 accounts per search.
+- **Personal Gmail only.** Only `@gmail.com` / `@googlemail.com` accounts can be linked.
+- **Consent per MCP client.** A new client (or a new browser) gets the Allow/Deny page before Google sign-in. This prevents another app from silently obtaining access through your Google session.
+
+## Development
+
+```sh
+cp .dev.vars.example .dev.vars   # fill in test values
+npm run db:migrate:local
+npm run dev                       # http://localhost:8787 (add http://localhost:8787/callback and /link/callback to the Google client to sign in locally)
+npm test
+npm run typecheck
+```
+
+Code map: `src/index.ts` (routing, OAuth provider), `src/auth.ts` (owner sign-in), `src/link.ts` (linking Gmail accounts), `src/mcp.ts` (tools), `src/query.ts` (search fields → Gmail query), `src/gmail.ts` (Gmail API and MIME parsing), `src/store.ts` (D1, token refresh), `src/crypto.ts`.
