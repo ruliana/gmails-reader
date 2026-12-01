@@ -36,8 +36,13 @@ cd gmails-reader
 npm install
 npx wrangler login
 
-npx wrangler kv namespace create OAUTH_KV   # copy the "id" into wrangler.jsonc → kv_namespaces[0].id
-npx wrangler d1 create gmails-reader        # copy the "database_id" into wrangler.jsonc → d1_databases[0].database_id
+npx wrangler kv namespace create OAUTH_KV   # note the "id"
+npx wrangler d1 create gmails-reader        # note the "database_id"
+```
+
+Put both ids into `wrangler.jsonc` locally (replacing the `REPLACE_WITH_…` placeholders) but **don't commit them**; CI fills them in from repository variables (see [Continuous deployment](#continuous-deployment)). Then:
+
+```sh
 npm run db:migrate                          # creates the tables in the remote D1 database
 npx wrangler deploy                         # first deploy, to learn your URL
 ```
@@ -99,6 +104,26 @@ Then try: *"Find emails from my bank in all accounts since 2024-01-01 with PDF a
 - **Limits.** Searches use Gmail's batch API (about 3 requests per account per search), so the Workers free plan (50 outbound requests per invocation) handles roughly 10–15 accounts per search.
 - **Personal Gmail only.** Only `@gmail.com` / `@googlemail.com` accounts can be linked.
 - **Consent per MCP client.** A new client (or a new browser) gets the Allow/Deny page before Google sign-in. This prevents another app from silently obtaining access through your Google session.
+
+## Continuous deployment
+
+`.github/workflows/ci.yml` runs typecheck and tests on every pull request. When they pass, it squash-merges the PR, deletes its branch, applies D1 migrations and deploys `main` to Cloudflare. A push to `main` also deploys. There is no staging: merged means live.
+
+One-time setup in GitHub → the repository → **Settings**:
+
+1. **Secrets and variables → Actions → Secrets:**
+   - `CLOUDFLARE_API_TOKEN`: create at [dash.cloudflare.com/profile/api-tokens](https://dash.cloudflare.com/profile/api-tokens) from the **Edit Cloudflare Workers** template, and add the permission **Account → D1 → Edit**.
+   - `CLOUDFLARE_ACCOUNT_ID`: shown by `npx wrangler whoami`, or on the Workers overview page.
+2. **Secrets and variables → Actions → Variables:** `KV_NAMESPACE_ID` and `D1_DATABASE_ID` from step 1 of Setup.
+3. **Actions → General → Workflow permissions:** leave as is; the workflow requests the write access it needs per job.
+
+The Worker's own secrets (`GOOGLE_CLIENT_ID`, etc.) stay in Cloudflare (`wrangler secret put`); a deploy doesn't touch them.
+
+Limits:
+
+- Only PRs from branches in this repository auto-merge. PRs from forks run the checks but never merge or deploy.
+- A PR that changes files under `.github/workflows/` can't be merged by the built-in `GITHUB_TOKEN` (GitHub forbids it), so merge those by hand.
+- Draft PRs don't merge until marked ready.
 
 ## Development
 
