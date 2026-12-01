@@ -72,12 +72,24 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
+      # Pasted secrets often carry a trailing newline or spaces, which break URLs and auth headers.
+      - name: Normalize Cloudflare credentials
+        env:
+          TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          ACCOUNT: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          token=$(printf '%s' "$TOKEN" | tr -d '[:space:]')
+          account=$(printf '%s' "$ACCOUNT" | tr -d '[:space:]')
+          test -n "$token" || { echo "::error::Repository secret CLOUDFLARE_API_TOKEN is missing"; exit 1; }
+          test -n "$account" || { echo "::error::Repository secret CLOUDFLARE_ACCOUNT_ID is missing"; exit 1; }
+          echo "::add-mask::$token"
+          echo "::add-mask::$account"
+          echo "CLOUDFLARE_API_TOKEN=$token" >> "$GITHUB_ENV"
+          echo "CLOUDFLARE_ACCOUNT_ID=$account" >> "$GITHUB_ENV"
       # Finds the KV namespace and D1 database by name, creating them on first deploy.
       # Repository variables KV_NAMESPACE_ID / D1_DATABASE_ID override the lookup.
       - name: Find or create KV and D1, fill in their ids
         env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           KV_NAMESPACE_ID: ${{ vars.KV_NAMESPACE_ID }}
           D1_DATABASE_ID: ${{ vars.D1_DATABASE_ID }}
           KV_TITLE: gmails-reader-oauth
@@ -106,11 +118,5 @@ jobs:
           sed -i "s/REPLACE_WITH_YOUR_KV_NAMESPACE_ID/$KV_NAMESPACE_ID/; s/REPLACE_WITH_YOUR_D1_DATABASE_ID/$D1_DATABASE_ID/" wrangler.jsonc
       - name: Apply D1 migrations
         run: npx wrangler d1 migrations apply gmails-reader --remote
-        env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
       - name: Deploy
         run: npx wrangler deploy
-        env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
