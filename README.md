@@ -3,8 +3,8 @@
 A remote [MCP](https://modelcontextprotocol.io) server on Cloudflare Workers that searches and reads **several personal Gmail accounts** from one connector in Claude or ChatGPT.
 
 - **Read-only.** Google access uses only the `gmail.readonly` scope. Nothing can send, delete or modify mail.
-- **Single user.** Only the Google account you set as `OWNER_EMAIL` can connect an MCP client. Nothing about the owner is in the code; it all comes from secrets.
-- **Many Gmail accounts.** The `link_account` tool gives you a one-time link; open it, sign in with another `@gmail.com` account, and it becomes searchable.
+- **Invite-only, private per user.** Only Google accounts listed in the `ALLOWED_EMAILS` secret can connect (you and a few friends). Each user sees only the Gmail accounts *they* linked, never anyone else's. Nothing about the users is in the code; it all comes from secrets.
+- **Many Gmail accounts per user.** Signing in links your own inbox. The `link_account` tool gives you a one-time link for any other `@gmail.com` account; authorize it and it becomes searchable for you. Two users can link the same Gmail (e.g. a family account) independently.
 - **Gmail advanced search across all accounts.** From, to, subject, words, exact phrase, exclusions, date ranges, relative age, size, attachments, labels, folders, categories, read/starred state, or raw Gmail syntax.
 - **Storage.** Google refresh tokens are AES-256-GCM encrypted (key derived from `APP_SECRET`) in a D1 database on your Cloudflare account. MCP client tokens live in Workers KV, hashed, via [`workers-oauth-provider`](https://github.com/cloudflare/workers-oauth-provider).
 
@@ -18,8 +18,8 @@ A remote [MCP](https://modelcontextprotocol.io) server on Cloudflare Workers tha
 | `get_attachment_text` | Content of a text attachment (txt, csv, json, html, ics…). |
 | `list_labels` | Labels of an account, for the `label` filter. |
 | `list_accounts` | Linked accounts and their status. |
-| `link_account` | One-time URL (15 min) to add a Gmail account, or re-link one marked `needs_relink`. |
-| `unlink_account` | Remove an account and revoke its Google token. |
+| `link_account` | Takes a Gmail address; returns a one-time URL (15 min) to authorize it, or re-link one marked `needs_relink`. |
+| `unlink_account` | Remove one of your linked accounts (revokes the Google token unless another user still links that Gmail). |
 | `search`, `fetch` | Simple query + fetch-by-id pair that ChatGPT connectors and deep research expect. |
 
 `search_emails` fields: `query` (raw Gmail syntax), `from`, `to`, `cc`, `bcc`, `subject`, `has_words`, `exact_phrase`, `doesnt_have`, `after`, `before` (YYYY-MM-DD), `newer_than`, `older_than` (`7d`, `3m`, `1y`), `has_attachment`, `filename`, `has` (drive, document, spreadsheet, …), `label`, `in` (inbox, sent, anywhere, …), `is` (unread, starred, important, …), `category`, `larger`, `smaller`, `list`, `deliveredto`, `rfc822msgid`, plus `accounts`, `max_results`, `page_tokens`, `include_spam_trash`.
@@ -55,10 +55,10 @@ In the [Google Cloud console](https://console.cloud.google.com/):
 2. **Enable the Gmail API:** APIs & Services → Library → "Gmail API" → Enable.
 3. **Google Auth Platform → Branding:** app name (anything, e.g. "My Gmail reader"), your email as support and developer contact. Save.
 4. **Audience:** user type **External**. Then click **Publish app** so the status is **In production**. Do *not* submit for verification.
-   - Why: in *Testing*, Google expires refresh tokens after 7 days, so every account would need re-linking weekly. In *In production* without verification, tokens don't have that limit; the cost is an "unverified app" warning at sign-in and a cap of 100 users, both irrelevant for personal use.
+   - Why: in *Testing*, Google expires refresh tokens after 7 days, so every account would need re-linking weekly. In *In production* without verification, tokens don't have that limit; the cost is an "unverified app" warning at sign-in and a cap of 100 users, fine for you and a few friends (the cap counts every Google account that ever authorizes, linked ones included).
 5. **Data access → Add or remove scopes:** add `openid`, `.../auth/userinfo.email` and `https://www.googleapis.com/auth/gmail.readonly`. Save.
 6. **Clients → Create client:** type **Web application**. Under *Authorized redirect URIs* add exactly:
-   - `BASE_URL/callback` (owner sign-in)
+   - `BASE_URL/callback` (user sign-in)
    - `BASE_URL/link/callback` (linking Gmail accounts)
 7. Copy the **Client ID** and **Client secret**.
 
@@ -69,7 +69,7 @@ When you sign in you will see "Google hasn't verified this app". Click **Advance
 ```sh
 npx wrangler secret put GOOGLE_CLIENT_ID       # from step 2.7
 npx wrangler secret put GOOGLE_CLIENT_SECRET   # from step 2.7
-npx wrangler secret put OWNER_EMAIL            # the Google account allowed to connect MCP clients
+npx wrangler secret put ALLOWED_EMAILS         # who may use the server, e.g. you@gmail.com,friend@gmail.com
 openssl rand -base64 48                        # generate a value for the next one
 npx wrangler secret put APP_SECRET             # at least 32 characters; keep a copy somewhere safe
 npx wrangler deploy
@@ -88,11 +88,13 @@ The MCP endpoint is **`BASE_URL/mcp`** (streamable HTTP, OAuth). Both clients di
 
 (Menu names in both apps change often; look for "custom connector" or "developer mode" if these moved.)
 
-Connecting shows a short consent page on your Worker (**Allow**), then Google sign-in. Sign in with `OWNER_EMAIL` and keep the Gmail permission ticked; any other account is refused. That sign-in also links your own Gmail (read-only), so it's searchable right away. The connection stays valid as long as it's used at least once every 30 days.
+Connecting shows a short consent page on your Worker (**Allow**), then Google sign-in. Sign in with an address from `ALLOWED_EMAILS` and keep the Gmail permission ticked; anyone else is refused. That sign-in identifies you on every later connection and also links your own Gmail (read-only), so it's searchable right away. The connection stays valid as long as it's used at least once every 30 days.
 
 ### 5. Link Gmail accounts
 
-Ask the assistant: *"Link a Gmail account"*. It calls `link_account` and shows you a URL. Open it, click **Continue with Google**, and sign in with the account to add. Repeat for each extra account. Your own (`OWNER_EMAIL`) is already linked when you connect.
+Ask the assistant: *"Link my other Gmail, someone@gmail.com"*. It calls `link_account` with that address and shows you a URL. Open it, click **Continue with Google**, and authorize that account. It's now readable by you (only). Repeat as often as you like.
+
+To add or remove a friend, update the `ALLOWED_EMAILS` secret. Removal takes effect on their next request.
 
 Then try: *"Find emails from my bank in all accounts since 2024-01-01 with PDF attachments."*
 
@@ -132,4 +134,4 @@ npm test
 npm run typecheck
 ```
 
-Code map: `src/index.ts` (routing, OAuth provider), `src/auth.ts` (owner sign-in), `src/link.ts` (linking Gmail accounts), `src/mcp.ts` (tools), `src/query.ts` (search fields → Gmail query), `src/gmail.ts` (Gmail API and MIME parsing), `src/store.ts` (D1, token refresh), `src/crypto.ts`.
+Code map: `src/index.ts` (routing, OAuth provider), `src/auth.ts` (user sign-in, allowlist), `src/link.ts` (linking Gmail accounts), `src/mcp.ts` (tools), `src/query.ts` (search fields → Gmail query), `src/gmail.ts` (Gmail API and MIME parsing), `src/store.ts` (D1, token refresh), `src/crypto.ts`.

@@ -19,6 +19,7 @@ import { createLinkUrl } from "./link";
 import { buildGmailQuery, searchFields } from "./query";
 import {
   AccountUnavailableError,
+  otherLinksCount,
   accessTokenFor,
   decryptRefreshToken,
   deleteAccount,
@@ -50,17 +51,17 @@ export function gmailUrl(account: string, threadId: string): string {
   return `https://mail.google.com/mail/u/${encodeURIComponent(account)}/#all/${threadId}`;
 }
 
-async function accountRow(env: Env, email: string): Promise<AccountRow> {
-  const row = await getAccount(env, email);
+async function accountRow(env: Env, user: string, email: string): Promise<AccountRow> {
+  const row = await getAccount(env, user, email);
   if (!row) {
-    const linked = (await listAccounts(env)).map((a) => a.email);
+    const linked = (await listAccounts(env, user)).map((a) => a.email);
     throw new UserError(`${email} is not linked. Linked accounts: ${linked.join(", ") || "none (use link_account)"}`);
   }
   return row;
 }
 
-async function tokenFor(env: Env, email: string): Promise<{ row: AccountRow; token: string }> {
-  const row = await accountRow(env, email);
+async function tokenFor(env: Env, user: string, email: string): Promise<{ row: AccountRow; token: string }> {
+  const row = await accountRow(env, user, email);
   return { row, token: await accessTokenFor(env, row) };
 }
 
@@ -115,9 +116,9 @@ interface SearchArgs extends Record<string, unknown> {
   include_spam_trash?: boolean;
 }
 
-export async function searchAll(env: Env, args: SearchArgs & Parameters<typeof buildGmailQuery>[0]) {
+export async function searchAll(env: Env, user: string, args: SearchArgs & Parameters<typeof buildGmailQuery>[0]) {
   const q = buildGmailQuery(args);
-  const linked = await listAccounts(env);
+  const linked = await listAccounts(env, user);
   if (!linked.length) throw new UserError("No Gmail accounts are linked yet. Use link_account to add one.");
   const wanted = args.accounts?.length ? args.accounts.map((a) => a.toLowerCase()) : linked.map((a) => a.email);
   const unknown = wanted.filter((w) => !linked.some((l) => l.email === w));
@@ -127,7 +128,7 @@ export async function searchAll(env: Env, args: SearchArgs & Parameters<typeof b
   const perAccount = await Promise.all(
     wanted.map(async (email) => {
       try {
-        const { token } = await tokenFor(env, email);
+        const { token } = await tokenFor(env, user, email);
         const list = await listMessages(token, q, max, args.page_tokens?.[email], args.include_spam_trash);
         const meta = await batchGetMetadata(
           token,
@@ -157,7 +158,8 @@ export async function searchAll(env: Env, args: SearchArgs & Parameters<typeof b
   };
 }
 
-export function createServer(env: Env, origin: string): McpServer {
+/** One server per request, bound to the signed-in user: every tool only sees that user's accounts. */
+export function createServer(env: Env, origin: string, user: string): McpServer {
   const server = new McpServer(
     { name: "gmails-reader", version: "0.1.0" },
     {
@@ -169,7 +171,7 @@ export function createServer(env: Env, origin: string): McpServer {
   server.registerTool(
     "list_accounts",
     { title: "List linked Gmail accounts", description: "Lists the Gmail accounts this server can read, with their status.", annotations: READ_ONLY },
-    async () => guard(async () => ok({ accounts: await listAccounts(env) })),
+    async () => guard(async () => ok({ signed_in_as: user, accounts: await listAccounts(env, user) })),
   );
 
   server.registerTool(
@@ -177,18 +179,18 @@ export function createServer(env: Env, origin: string): McpServer {
     {
       title: "Get a link to add a Gmail account",
       description:
-        "Returns a one-time URL (valid 15 minutes) that the user opens in a browser to grant read-only access to another personal Gmail account. Also use it to re-link an account whose status is needs_relink. Show the URL to the user; do not open it yourself.",
-      inputSchema: z.object({ email_hint: z.string().optional().describe("Optional Gmail address to pre-select on Google's sign-in page") }),
+        "Returns a one-time URL (valid 15 minutes) that the user opens in a browser to grant read-only access to another personal Gmail account, which then becomes readable by this user only. Also use it to re-link an account whose status is needs_relink. Show the URL to the user; do not open it yourself.",
+      inputSchema: z.object({ email: z.string().describe("The Gmail address to link (pre-selected on Google's sign-in page)") }),
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
     },
-    async ({ email_hint }) =>
+    async ({ email }) =>
       guard(async () => {
-        const link = await createLinkUrl(env, origin, email_hint);
+        const link = await createLinkUrl(env, origin, user, email);
         return ok({
           url: link.url,
           expires_in_minutes: link.expiresInMinutes,
           instructions:
-            "Open the URL, click Continue with Google, and sign in with the Gmail account to add. Google warns that the app is unverified (it is your own app): choose Advanced, continue, and keep the Gmail permission ticked.",
+            "Open the URL, click Continue with Google, and sign in with the Gmail account to add (any account you sign in with there is the one that gets linked). Google warns that the app is unverified (it is your own app): choose Advanced, continue, and keep the Gmail permission ticked.",
         });
       }),
   );
@@ -197,19 +199,22 @@ export function createServer(env: Env, origin: string): McpServer {
     "unlink_account",
     {
       title: "Remove a linked Gmail account",
-      description: "Removes a linked Gmail account and revokes this server's Google access to it. Ask the user to confirm first.",
+      description: "Removes one of the user's linked Gmail accounts. Ask the user to confirm first.",
       inputSchema: z.object({ email: z.string().describe("The linked Gmail address to remove") }),
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
     },
     async ({ email }) =>
       guard(async () => {
-        const row = await deleteAccount(env, email);
+        const row = await deleteAccount(env, user, email);
         if (!row) throw new UserError(`${email} is not linked.`);
+        // Google revokes the whole grant for that Gmail account, so only revoke when no other user still links it.
         let revoked = false;
-        try {
-          revoked = await revokeToken(await decryptRefreshToken(env, row));
-        } catch {
-          revoked = false;
+        if ((await otherLinksCount(env, row)) === 0) {
+          try {
+            revoked = await revokeToken(await decryptRefreshToken(env, row));
+          } catch {
+            revoked = false;
+          }
         }
         return ok({ removed: row.email, google_access_revoked: revoked });
       }),
@@ -230,7 +235,7 @@ export function createServer(env: Env, origin: string): McpServer {
       }),
       annotations: READ_ONLY,
     },
-    async (args) => guard(async () => ok(await searchAll(env, args))),
+    async (args) => guard(async () => ok(await searchAll(env, user, args))),
   );
 
   server.registerTool(
@@ -247,7 +252,7 @@ export function createServer(env: Env, origin: string): McpServer {
     },
     async ({ account, message_id, max_chars }) =>
       guard(async () => {
-        const { row, token } = await tokenFor(env, account);
+        const { row, token } = await tokenFor(env, user, account);
         return ok(renderMessage(row.email, await getMessage(token, message_id), max_chars ?? 20000));
       }),
   );
@@ -266,7 +271,7 @@ export function createServer(env: Env, origin: string): McpServer {
     },
     async ({ account, thread_id, max_chars_per_message }) =>
       guard(async () => {
-        const { row, token } = await tokenFor(env, account);
+        const { row, token } = await tokenFor(env, user, account);
         const thread = await getThread(token, thread_id);
         return ok({
           account: row.email,
@@ -292,7 +297,7 @@ export function createServer(env: Env, origin: string): McpServer {
     },
     async ({ account, message_id, attachment_id, max_chars }) =>
       guard(async () => {
-        const { token } = await tokenFor(env, account);
+        const { token } = await tokenFor(env, user, account);
         const msg = await getMessage(token, message_id);
         const info = extractBody(msg.payload).attachments.find((a) => a.attachmentId === attachment_id);
         if (!info) throw new UserError("Attachment not found in that message.");
@@ -316,7 +321,7 @@ export function createServer(env: Env, origin: string): McpServer {
     },
     async ({ account }) =>
       guard(async () => {
-        const { row, token } = await tokenFor(env, account);
+        const { row, token } = await tokenFor(env, user, account);
         const labels = await listLabels(token);
         return ok({ account: row.email, labels: labels.map((l) => ({ name: l.name, type: l.type })) });
       }),
@@ -334,7 +339,7 @@ export function createServer(env: Env, origin: string): McpServer {
     },
     async ({ query }) =>
       guard(async () => {
-        const r = await searchAll(env, { query, max_results: 10 });
+        const r = await searchAll(env, user, { query, max_results: 10 });
         return ok({
           results: r.messages.map((m) => ({
             id: `${m.account}/${m.id}`,
@@ -358,7 +363,7 @@ export function createServer(env: Env, origin: string): McpServer {
         const slash = id.lastIndexOf("/");
         if (slash < 1) throw new UserError("id must look like account@gmail.com/messageId");
         const account = id.slice(0, slash);
-        const { row, token } = await tokenFor(env, account);
+        const { row, token } = await tokenFor(env, user, account);
         const m = renderMessage(row.email, await getMessage(token, id.slice(slash + 1)), 50000);
         const head = [`From: ${m.from ?? ""}`, `To: ${m.to ?? ""}`, m.cc ? `Cc: ${m.cc}` : "", `Date: ${m.date ?? ""}`, `Subject: ${m.subject ?? ""}`]
           .filter(Boolean)

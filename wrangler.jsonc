@@ -27,5 +27,5 @@
   "triggers": { "crons": ["17 4 * * *"] }
 
   // Secrets (set with `npx wrangler secret put NAME`, never commit them):
-  //   GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, OWNER_EMAIL, APP_SECRET
+  //   GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, ALLOWED_EMAILS, APP_SECRET
 }

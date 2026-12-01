@@ -5,6 +5,7 @@ import { GoogleAuthError, refreshAccessToken } from "./google";
 export type AccountStatus = "active" | "needs_relink";
 
 export interface AccountRow {
+  user_email: string;
   email: string;
   refresh_token_enc: string;
   access_token_enc: string | null;
@@ -22,50 +23,67 @@ export interface AccountSummary {
 
 const now = () => Math.floor(Date.now() / 1000);
 
-export async function listAccounts(env: Env): Promise<AccountSummary[]> {
+// Every query is scoped to the signed-in user: a user never sees another user's accounts.
+
+const lc = (e: string) => e.trim().toLowerCase();
+const ctx = (kind: "refresh" | "access", row: { user_email: string; email: string }) => `${kind}:${row.user_email}:${row.email}`;
+
+export async function listAccounts(env: Env, user: string): Promise<AccountSummary[]> {
   const { results } = await env.DB.prepare(
-    "SELECT email, status, linked_at FROM accounts ORDER BY linked_at",
-  ).all<Pick<AccountRow, "email" | "status" | "linked_at">>();
+    "SELECT email, status, linked_at FROM accounts WHERE user_email = ? ORDER BY linked_at",
+  )
+    .bind(lc(user))
+    .all<Pick<AccountRow, "email" | "status" | "linked_at">>();
   return results.map((r) => ({ email: r.email, status: r.status, linked_at: new Date(r.linked_at * 1000).toISOString() }));
 }
 
-export async function getAccount(env: Env, email: string): Promise<AccountRow | null> {
-  return env.DB.prepare("SELECT * FROM accounts WHERE email = ?").bind(email.toLowerCase()).first<AccountRow>();
+export async function getAccount(env: Env, user: string, email: string): Promise<AccountRow | null> {
+  return env.DB.prepare("SELECT * FROM accounts WHERE user_email = ? AND email = ?").bind(lc(user), lc(email)).first<AccountRow>();
 }
 
 export async function saveAccount(
   env: Env,
+  user: string,
   email: string,
   refreshToken: string,
   accessToken: string,
   expiresIn: number,
 ): Promise<void> {
-  const e = email.toLowerCase();
+  const key = { user_email: lc(user), email: lc(email) };
   const t = now();
   await env.DB.prepare(
-    `INSERT INTO accounts (email, refresh_token_enc, access_token_enc, access_token_expires_at, status, linked_at, updated_at)
-     VALUES (?1, ?2, ?3, ?4, 'active', ?5, ?5)
-     ON CONFLICT(email) DO UPDATE SET refresh_token_enc = ?2, access_token_enc = ?3,
-       access_token_expires_at = ?4, status = 'active', updated_at = ?5`,
+    `INSERT INTO accounts (user_email, email, refresh_token_enc, access_token_enc, access_token_expires_at, status, linked_at, updated_at)
+     VALUES (?1, ?2, ?3, ?4, ?5, 'active', ?6, ?6)
+     ON CONFLICT(user_email, email) DO UPDATE SET refresh_token_enc = ?3, access_token_enc = ?4,
+       access_token_expires_at = ?5, status = 'active', updated_at = ?6`,
   )
     .bind(
-      e,
-      await encrypt(env.APP_SECRET, refreshToken, `refresh:${e}`),
-      await encrypt(env.APP_SECRET, accessToken, `access:${e}`),
+      key.user_email,
+      key.email,
+      await encrypt(env.APP_SECRET, refreshToken, ctx("refresh", key)),
+      await encrypt(env.APP_SECRET, accessToken, ctx("access", key)),
       t + expiresIn,
       t,
     )
     .run();
 }
 
-export async function deleteAccount(env: Env, email: string): Promise<AccountRow | null> {
-  const row = await getAccount(env, email);
-  if (row) await env.DB.prepare("DELETE FROM accounts WHERE email = ?").bind(row.email).run();
+export async function deleteAccount(env: Env, user: string, email: string): Promise<AccountRow | null> {
+  const row = await getAccount(env, user, email);
+  if (row) await env.DB.prepare("DELETE FROM accounts WHERE user_email = ? AND email = ?").bind(row.user_email, row.email).run();
   return row;
 }
 
+/** How many users (other than this row's) still link the same Gmail account. */
+export async function otherLinksCount(env: Env, row: AccountRow): Promise<number> {
+  const r = await env.DB.prepare("SELECT COUNT(*) AS n FROM accounts WHERE email = ? AND user_email != ?")
+    .bind(row.email, row.user_email)
+    .first<{ n: number }>();
+  return r?.n ?? 0;
+}
+
 export async function decryptRefreshToken(env: Env, row: AccountRow): Promise<string> {
-  return decrypt(env.APP_SECRET, row.refresh_token_enc, `refresh:${row.email}`);
+  return decrypt(env.APP_SECRET, row.refresh_token_enc, ctx("refresh", row));
 }
 
 export class AccountUnavailableError extends Error {}
@@ -76,15 +94,17 @@ export async function accessTokenFor(env: Env, row: AccountRow): Promise<string>
     throw new AccountUnavailableError(`${row.email} needs to be linked again (Google access was revoked or expired). Use link_account.`);
   }
   if (row.access_token_enc && row.access_token_expires_at && row.access_token_expires_at - 120 > now()) {
-    return decrypt(env.APP_SECRET, row.access_token_enc, `access:${row.email}`);
+    return decrypt(env.APP_SECRET, row.access_token_enc, ctx("access", row));
   }
   let token;
   try {
     token = await refreshAccessToken(env, await decryptRefreshToken(env, row));
   } catch (err) {
     if (err instanceof GoogleAuthError && err.isRevoked) {
-      await env.DB.prepare("UPDATE accounts SET status = 'needs_relink', access_token_enc = NULL, updated_at = ? WHERE email = ?")
-        .bind(now(), row.email)
+      await env.DB.prepare(
+        "UPDATE accounts SET status = 'needs_relink', access_token_enc = NULL, updated_at = ? WHERE user_email = ? AND email = ?",
+      )
+        .bind(now(), row.user_email, row.email)
         .run();
       throw new AccountUnavailableError(`${row.email} needs to be linked again (Google said: ${err.message}). Use link_account.`);
     }
@@ -92,13 +112,13 @@ export async function accessTokenFor(env: Env, row: AccountRow): Promise<string>
   }
   const t = now();
   const sets = ["access_token_enc = ?1", "access_token_expires_at = ?2", "updated_at = ?3"];
-  const binds: unknown[] = [await encrypt(env.APP_SECRET, token.access_token, `access:${row.email}`), t + token.expires_in, t];
+  const binds: unknown[] = [await encrypt(env.APP_SECRET, token.access_token, ctx("access", row)), t + token.expires_in, t];
   if (token.refresh_token) {
     sets.push("refresh_token_enc = ?4");
-    binds.push(await encrypt(env.APP_SECRET, token.refresh_token, `refresh:${row.email}`));
+    binds.push(await encrypt(env.APP_SECRET, token.refresh_token, ctx("refresh", row)));
   }
-  binds.push(row.email);
-  await env.DB.prepare(`UPDATE accounts SET ${sets.join(", ")} WHERE email = ?${binds.length}`)
+  binds.push(row.user_email, row.email);
+  await env.DB.prepare(`UPDATE accounts SET ${sets.join(", ")} WHERE user_email = ?${binds.length - 1} AND email = ?${binds.length}`)
     .bind(...binds)
     .run();
   return token.access_token;
