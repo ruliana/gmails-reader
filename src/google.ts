@@ -14,6 +14,8 @@ export interface AuthUrlOptions {
   scopes: string[];
   /** Ask for a refresh token (linking a Gmail account). */
   offline?: boolean;
+  /** Force the consent screen so Google issues a new refresh token. Defaults to `offline`. */
+  forceConsent?: boolean;
   loginHint?: string;
 }
 
@@ -26,13 +28,10 @@ export function googleAuthUrl(env: Env, o: AuthUrlOptions): string {
   u.searchParams.set("state", o.state);
   u.searchParams.set("code_challenge", o.codeChallenge);
   u.searchParams.set("code_challenge_method", "S256");
-  if (o.offline) {
-    u.searchParams.set("access_type", "offline");
-    // consent forces Google to issue a refresh token even if the app was approved before.
-    u.searchParams.set("prompt", "consent select_account");
-  } else {
-    u.searchParams.set("prompt", "select_account");
-  }
+  if (o.offline) u.searchParams.set("access_type", "offline");
+  // consent forces Google to issue a refresh token even if the app was approved before.
+  u.searchParams.set("prompt", (o.forceConsent ?? o.offline) ? "consent select_account" : "select_account");
+  if (o.offline) u.searchParams.set("include_granted_scopes", "true");
   if (o.loginHint) u.searchParams.set("login_hint", o.loginHint);
   return u.toString();
 }

@@ -40,3 +40,19 @@ describe("buildGmailQuery", () => {
     expect(() => buildGmailQuery({ after: "last week" })).toThrow(/after must be a date/);
   });
 });
+
+import { googleAuthUrl } from "../src/google";
+
+describe("googleAuthUrl", () => {
+  const env = { GOOGLE_CLIENT_ID: "cid" } as never;
+  const base = { redirectUri: "https://x/callback", state: "s", codeChallenge: "c", scopes: ["openid"] };
+  it("forces consent for offline access by default", () => {
+    const u = new URL(googleAuthUrl(env, { ...base, offline: true }));
+    expect(u.searchParams.get("access_type")).toBe("offline");
+    expect(u.searchParams.get("prompt")).toBe("consent select_account");
+  });
+  it("skips forced consent when a refresh token is already stored", () => {
+    const u = new URL(googleAuthUrl(env, { ...base, offline: true, forceConsent: false }));
+    expect(u.searchParams.get("prompt")).toBe("select_account");
+  });
+});

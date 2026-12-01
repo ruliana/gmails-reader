@@ -88,11 +88,11 @@ The MCP endpoint is **`BASE_URL/mcp`** (streamable HTTP, OAuth). Both clients di
 
 (Menu names in both apps change often; look for "custom connector" or "developer mode" if these moved.)
 
-Connecting shows a short consent page on your Worker (**Allow**), then Google sign-in. Sign in with `OWNER_EMAIL`; any other account is refused. The connection stays valid as long as it's used at least once every 30 days.
+Connecting shows a short consent page on your Worker (**Allow**), then Google sign-in. Sign in with `OWNER_EMAIL` and keep the Gmail permission ticked; any other account is refused. That sign-in also links your own Gmail (read-only), so it's searchable right away. The connection stays valid as long as it's used at least once every 30 days.
 
 ### 5. Link Gmail accounts
 
-Ask the assistant: *"Link a Gmail account"*. It calls `link_account` and shows you a URL. Open it, click **Continue with Google**, and sign in with the account to add. Repeat for each account, **including your own** if you want it searchable (signing in as owner does not link it).
+Ask the assistant: *"Link a Gmail account"*. It calls `link_account` and shows you a URL. Open it, click **Continue with Google**, and sign in with the account to add. Repeat for each extra account. Your own (`OWNER_EMAIL`) is already linked when you connect.
 
 Then try: *"Find emails from my bank in all accounts since 2024-01-01 with PDF attachments."*
 
